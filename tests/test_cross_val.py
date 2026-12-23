@@ -17,6 +17,7 @@ from sklearn.model_selection import (
     RepeatedKFold,
     RepeatedStratifiedKFold,
     ShuffleSplit,
+    StratifiedShuffleSplit,
     train_test_split,
 )
 
@@ -26,7 +27,12 @@ from sharp_cv import (
     sharp_cross_val_test,
     sharp_test,
 )
-from sharp_cv.cross_val import _build_diff_AB
+from sharp_cv.cross_val import (
+    _build_diff_AB,
+    _encode_groups,
+    _resolve_scheme,
+    _split_rows,
+)
 
 MAX_SEED = 2**31 - 1
 
@@ -78,7 +84,7 @@ def test_bad_arguments_raise_before_any_fitting():
     cv = RepeatedKFold(n_splits=3, n_repeats=2)
     cases = [
         (dict(cv=5), NotImplementedError, "cv=KFold runs a single"),
-        (dict(cv=GroupKFold(3)), ValueError, "GroupKFold is not supported"),
+        (dict(cv=GroupKFold(3)), ValueError, "GroupKFold is not supported as cv"),
         (
             dict(cv=RepeatedKFold(n_splits=3, n_repeats=1)),
             ValueError,
@@ -354,3 +360,121 @@ def test_dataframe_input_matches_ndarray_and_keeps_column_names():
         random_state=0,
     )
     _check_result(r, (2, 2))
+
+
+def _uneven_groups():
+    """150 rows or so in 24 groups of 2 to 11, in random order."""
+    rng = np.random.RandomState(0)
+    groups = rng.permutation(np.repeat(np.arange(24), rng.randint(2, 12, 24)))
+    X = np.column_stack([np.arange(len(groups)), rng.normal(size=(len(groups), 3))])
+    return X, rng.normal(size=len(groups)), groups
+
+
+@pytest.mark.parametrize(
+    "make_cv",
+    [
+        lambda strat: (RepeatedStratifiedKFold if strat else RepeatedKFold)(
+            n_splits=3, n_repeats=6
+        ),
+        lambda strat: (StratifiedShuffleSplit if strat else ShuffleSplit)(
+            n_splits=6, test_size=0.25
+        ),
+    ],
+)
+@pytest.mark.parametrize("stratify", [False, True])
+def test_groups_are_kept_whole(make_cv, stratify):
+    X, _, groups = _uneven_groups()
+    group_class = np.arange(24) % 2
+    y = group_class[groups]
+    encoded = _encode_groups(groups, y)
+    inner = make_cv(stratify)
+    scheme = _resolve_scheme(inner, y, stratify, random_state=0)
+    rng = np.random.RandomState(0)
+    halves = set()
+    for seed in range(6):
+        halves_rows = []
+        for n_half, splits in _split_rows(
+            y, encoded, seed, scheme.make_inner(rng), stratify
+        ):
+            rows = np.unique(np.concatenate([np.r_[a, b] for a, b in splits]))
+            assert n_half == len(rows)
+            halves_rows.append(rows)
+            for train, test in splits:
+                assert not set(groups[train]) & set(groups[test])
+                assert len(np.intersect1d(train, test)) == 0
+                # the rows of the chosen groups, all of them
+                for part in (train, test):
+                    whole = np.flatnonzero(np.isin(groups, groups[part]))
+                    np.testing.assert_array_equal(part, whole)
+                if stratify:
+                    counts = np.bincount(group_class[np.unique(groups[test])])
+                    assert abs(counts[0] - counts[1]) <= 1
+        a, b = halves_rows
+        assert not set(groups[a]) & set(groups[b])
+        assert len(set(groups[a])) == len(set(groups[b])) == 12
+        np.testing.assert_array_equal(np.sort(np.r_[a, b]), np.arange(len(y)))
+        halves.add(tuple(a))
+    # Uneven groups must not pin the half-split.
+    assert len(halves) == 6
+
+
+@pytest.mark.parametrize("classify", [False, True])
+def test_one_group_per_sample_matches_no_groups(classify):
+    if classify:
+        X, y = _classification()
+        models = LogisticRegression(C=0.01), LogisticRegression()
+        cv = RepeatedStratifiedKFold(n_splits=3, n_repeats=4)
+    else:
+        X, y = _regression()
+        models = Ridge(0.1), Ridge(10.0)
+        cv = RepeatedKFold(n_splits=3, n_repeats=4)
+    kw = dict(cv=cv, random_state=0, scoring=None if not classify else "accuracy")
+    plain = sharp_cross_val_test(*models, X, y, **kw)
+    grouped = sharp_cross_val_test(*models, X, y, groups=np.arange(len(y)), **kw)
+    np.testing.assert_allclose(grouped.diff_AB, plain.diff_AB, atol=1e-10)
+    assert grouped.pvalue == pytest.approx(plain.pvalue)
+
+
+def test_group_labels_can_be_strings_and_pandas():
+    pd = pytest.importorskip("pandas")
+    X, y, groups = _uneven_groups()
+    kw = dict(cv=RepeatedKFold(n_splits=3, n_repeats=3), random_state=0)
+    models = Ridge(0.1), Ridge(10.0)
+    expected = sharp_cross_val_test(*models, X, y, groups=groups, **kw)
+    names = pd.Series([f"subject{g:02d}" for g in groups], index=range(5, 5 + len(y)))
+    found = sharp_cross_val_test(*models, X, y, groups=names, n_jobs=2, **kw)
+    np.testing.assert_allclose(found.diff_AB, expected.diff_AB)
+
+
+def test_bad_groups_raise_before_any_fitting():
+    X, y, groups = _uneven_groups()
+    classes = np.arange(len(y)) % 2  # differs within groups
+    kfold = RepeatedKFold(n_splits=3, n_repeats=2)
+    stratified = RepeatedStratifiedKFold(n_splits=3, n_repeats=2)
+    cases = [
+        (y, dict(groups=groups[:-1], cv=kfold), "one label per sample"),
+        (y, dict(groups=groups[:, None], cv=kfold), "one label per sample"),
+        (classes, dict(groups=groups, cv=kfold, stratify=True), "single class"),
+        (classes, dict(groups=groups, cv=stratified), "single class"),
+        (y, dict(groups=groups % 5, cv=kfold), "5 groups into halves of 2 and 3"),
+    ]
+    _Recorder.fits = []
+    for target, kw, match in cases:
+        with pytest.raises(ValueError, match=match):
+            sharp_cross_val_test(_Recorder(), _Recorder(), X, target, **kw)
+    assert _Recorder.fits == []
+
+
+def test_classes_that_differ_within_groups_are_not_stratified():
+    X, _, groups = _uneven_groups()
+    y = np.arange(len(groups)) % 2
+    r = sharp_cross_val_test(
+        LogisticRegression(C=0.01),
+        LogisticRegression(),
+        X[:, 1:],
+        y,
+        groups=groups,
+        cv=RepeatedKFold(n_splits=3, n_repeats=4),
+        random_state=0,
+    )
+    _check_result(r, (4, 2))
