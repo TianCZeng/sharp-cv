@@ -94,6 +94,34 @@ result = sharp_cross_val_test(
 passed. A single-run splitter — an int, `KFold` or `StratifiedKFold` — has
 no repetition to work with and is rejected.
 
+### Grouped data
+
+If several samples come from one subject, site or other group, pass their
+labels as `groups`:
+
+```python
+result = sharp_cross_val_test(
+    Ridge(alpha=0.1), Ridge(alpha=10.0), X, y,
+    cv=RepeatedKFold(n_splits=5, n_repeats=30),
+    groups=subject,
+    random_state=0,
+)
+```
+
+Every split is then drawn over groups instead of samples. A group is never
+in both halves, nor in the training and test set of one fold, so the two
+halves stay independent. Keep using the splitters below: their `n_splits`,
+`test_size` and `train_size` refer to groups. `GroupKFold` and the other
+group-aware splitters are rejected.
+
+- Stratified splits need a single class per group, and stratify the groups.
+  If classes differ within a group, use `RepeatedKFold` or `ShuffleSplit`;
+  the half-split is then not stratified.
+- Halves and folds hold equal numbers of groups, so their numbers of
+  samples differ when group sizes do.
+- `groups` is not passed to the estimators, so the tuning folds inside a
+  `GridSearchCV` do not take it into account.
+
 ## The procedure
 
 One repetition of the split-half procedure is:
@@ -297,9 +325,8 @@ Printing the result shows the scalar fields and the shapes of the arrays.
   `cross_val_score` does, and `verbose` prints progress. The splits and
   fits do not depend on `n_jobs`, so results agree up to floating-point
   rounding.
-- There is no `groups` argument currently. The half-split is not group-aware, so
-  samples from one subject or site can land in both halves, and group-aware
-  splitters such as `GroupKFold` are rejected.
+- Pass `groups` (one label per sample, such as a subject or site) to keep
+  groups whole; see [Grouped data](#grouped-data).
 - `X` and `y` may be NumPy arrays, pandas objects or SciPy sparse matrices.
   Rows are selected the way `train_test_split` selects them, keeping the
   container, so pipelines that select pandas columns by name work.

@@ -36,9 +36,14 @@ Only ``n_splits``, ``n_repeats``, ``test_size``, ``train_size`` and
 called. Every split is drawn from one random stream, seeded by the
 ``random_state`` given to :func:`sharp_cross_val_test` or, when that is
 ``None``, by the splitter's own ``random_state``. Seeding either one gives
-a reproducible result. Group-aware splitters such as ``GroupKFold`` are
-rejected: there is no ``groups`` argument, and the half-split could place
-samples of one group in both halves.
+a reproducible result.
+
+With ``groups``, every split is drawn over groups instead of samples: the
+groups are divided into two halves, and the inner splitter then divides the
+groups of each half. No group is ever in both halves, nor in the training
+and test set of one fold. The splitters above are used as they are, so
+``GroupKFold`` and the other group-aware splitters are not needed and are
+rejected.
 
 Repetitions run in parallel with ``n_jobs``, as in
 :func:`sklearn.model_selection.cross_val_score`. The result does not
@@ -61,6 +66,7 @@ from sklearn.model_selection import (
     LeavePGroupsOut,
     ShuffleSplit,
     StratifiedGroupKFold,
+    StratifiedKFold,
     StratifiedShuffleSplit,
     check_cv,
     train_test_split,
@@ -83,7 +89,8 @@ _MAX_SEED = 2**31 - 1
 # Smallest inner test set allowed. Scores such as R^2 or a correlation are
 # undefined on a single sample and come out as NaN.
 _MIN_TEST_SAMPLES = 2
-# Rejected by _resolve_scheme: there is no groups argument to honour.
+# Rejected by _resolve_scheme: with groups=, the ordinary splitters divide the
+# groups.
 _GROUP_SPLITTERS = (
     GroupKFold,
     GroupShuffleSplit,
@@ -156,6 +163,7 @@ def sharp_cross_val_test(
     y,
     *,
     cv,
+    groups=None,
     scoring=None,
     stratify: bool | None = None,
     mode: str = "st",
@@ -189,10 +197,20 @@ def sharp_cross_val_test(
             for ``ShuffleSplit`` / ``StratifiedShuffleSplit``. Single-run
             splitters (an int, ``KFold``, ``StratifiedKFold``) and
             group-aware splitters are rejected.
+        groups: group label of each sample, such as a subject or site.
+            Groups are kept whole in the half-split and in the inner
+            splits, so ``n_splits``, ``test_size`` and ``train_size`` of
+            ``cv`` then refer to groups rather than samples. ``None``
+            splits samples. ``groups`` is not passed to the estimators: the
+            folds inside a ``GridSearchCV`` do not take it into account.
         scoring: sklearn scoring string or callable. ``None`` uses the
             estimators' ``score`` method.
         stratify: ``None`` stratifies the half-split when ``estimator_1``
-            is a classifier; ``True`` / ``False`` force the choice.
+            is a classifier; ``True`` / ``False`` force the choice. With
+            ``groups``, whole groups are stratified by their class. That
+            needs a single class per group; where classes differ within a
+            group, ``None`` leaves the half-split unstratified, and
+            ``True`` or a stratified ``cv`` is an error.
         mode: estimator mode, ``'st'`` by default (recommended). See
             :func:`~sharp_cv.sharp_test` for the options.
         fall_back_rho: only for ``'mm'`` / ``'mmc'``; ignored by the other
@@ -235,6 +253,7 @@ def sharp_cross_val_test(
         X,
         y,
         cv=cv,
+        groups=groups,
         scoring=scoring,
         stratify=stratify,
         fall_back_rho=fall_back_rho,
@@ -335,10 +354,10 @@ def _resolve_scheme(cv, y, is_clf: bool, random_state=None) -> _Scheme:
 
     if isinstance(splitter, _GROUP_SPLITTERS):
         raise ValueError(
-            f"{type(splitter).__name__} is not supported: sharp_cross_val_test "
-            "has no groups argument, and the half-split would place samples of "
-            "one group in both halves. Use RepeatedKFold, "
-            "RepeatedStratifiedKFold, ShuffleSplit or StratifiedShuffleSplit."
+            f"{type(splitter).__name__} is not supported as cv. To keep groups "
+            "together, pass groups= and use RepeatedKFold, "
+            "RepeatedStratifiedKFold, ShuffleSplit or StratifiedShuffleSplit, "
+            "which then divide groups instead of samples."
         )
 
     # RepeatedKFold / RepeatedStratifiedKFold and user subclasses of
@@ -404,44 +423,104 @@ def _n_rows(a) -> int:
     return a.shape[0] if hasattr(a, "shape") else len(a)
 
 
-def _check_split_sizes(y, half_seed, inner, stratify) -> None:
-    """Make the splits of one repetition without fitting anything, so that
-    data too small for ``cv`` fail before any estimator is fitted.
+class _Groups(NamedTuple):
+    """``codes`` numbers the group of each sample from 0. ``y`` holds one
+    target value per group, or is ``None`` when it differs within a group."""
 
-    The halves and the inner test sets have the same sizes in every
-    repetition, so one repetition is enough to check them.
+    codes: np.ndarray
+    y: np.ndarray | None
+
+
+def _encode_groups(groups, y) -> _Groups | None:
+    if groups is None:
+        return None
+    groups = np.asarray(groups)
+    if groups.ndim != 1 or len(groups) != _n_rows(y):
+        raise ValueError(
+            "groups must be one-dimensional with one label per sample; got shape "
+            f"{groups.shape} for {_n_rows(y)} samples"
+        )
+    _, first, codes = np.unique(groups, return_index=True, return_inverse=True)
+    y = np.asarray(y)
+    group_y = y[first]
+    return _Groups(codes, group_y if np.array_equal(group_y[codes], y) else None)
+
+
+def _split_rows(y, groups, half_seed, inner, stratify):
+    """Splits of one repetition: for each half, its number of samples and a
+    list with the ``(train, test)`` sample indices of every inner split.
+
+    The units that are divided are samples or, with ``groups``, groups.
     """
-    n = _n_rows(y)
+    if groups is None:
+        unit_y = y
+        n_units = _n_rows(y)
+    else:
+        n_units = int(groups.codes.max()) + 1
+        # Only stratified splits read the target; they need groups.y.
+        unit_y = np.zeros(n_units) if groups.y is None else groups.y
+
+    def rows(units):
+        if groups is None:
+            return units
+        return np.flatnonzero(np.isin(groups.codes, units))
+
+    halves = train_test_split(
+        np.arange(n_units),
+        test_size=0.5,
+        stratify=unit_y if stratify else None,
+        random_state=half_seed,
+    )
+    out = []
+    for units in halves:
+        splits = [
+            (rows(units[train_idx]), rows(units[test_idx]))
+            for train_idx, test_idx in inner.split(units, _safe_indexing(unit_y, units))
+        ]
+        out.append((len(rows(units)), splits))
+    return out
+
+
+def _check_split_sizes(y, groups, tasks, stratify) -> None:
+    """Make the splits without fitting anything, so that data too small for
+    ``cv`` fail before any estimator is fitted.
+
+    Without groups, the halves and the inner test sets have the same sizes in
+    every repetition, so one repetition is enough to check them. With groups
+    the sizes vary, so all repetitions are checked.
+    """
+    if groups is None:
+        n, unit = _n_rows(y), "samples"
+        tasks = tasks[:1]
+    else:
+        n, unit = int(groups.codes.max()) + 1, "groups"
     where = (
-        f"each repetition splits the {n} samples into halves of {n // 2} "
+        f"each repetition splits the {n} {unit} into halves of {n // 2} "
         f"and {n - n // 2}"
     )
     try:
-        halves = train_test_split(
-            np.arange(n),
-            test_size=0.5,
-            stratify=y if stratify else None,
-            random_state=half_seed,
+        smallest = min(
+            len(test_rows)
+            for half_seed, inner in tasks
+            for _, splits in _split_rows(y, groups, half_seed, inner, stratify)
+            for _, test_rows in splits
         )
-        test_sizes = [
-            len(test_idx)
-            for rows in halves
-            for _, test_idx in inner.split(rows, _safe_indexing(y, rows))
-        ]
     except ValueError as e:
         raise ValueError(
             f"cv cannot split these data: {where}, and splitting failed: {e}"
         ) from e
-    if min(test_sizes) < _MIN_TEST_SAMPLES:
+    if smallest < _MIN_TEST_SAMPLES:
         raise ValueError(
             f"The data are too small for this cv: {where}, which leaves inner "
-            f"test sets of {min(test_sizes)} sample. Each needs at least "
+            f"test sets of {smallest} sample. Each needs at least "
             f"{_MIN_TEST_SAMPLES}, as scores such as R^2 are undefined on fewer. "
             "Use more samples, fewer inner folds or a larger test_size."
         )
 
 
-def _one_repetition(estimator_1, estimator_2, X, y, scorer, half_seed, inner, stratify):
+def _one_repetition(
+    estimator_1, estimator_2, X, y, groups, scorer, half_seed, inner, stratify
+):
     """One repetition: split into halves, cross-validate inside each.
 
     Returns ``(score_1, score_2, diff, test_fractions)``. The first three
@@ -449,26 +528,19 @@ def _one_repetition(estimator_1, estimator_2, X, y, scorer, half_seed, inner, st
     ``test_fractions`` is the fraction of a half held out by each inner
     test set, in the order the splits were run.
     """
-    X_A, X_B, y_A, y_B = train_test_split(
-        X,
-        y,
-        test_size=0.5,
-        stratify=y if stratify else None,
-        random_state=half_seed,
-    )
     score_1, score_2, diff, test_fractions = [], [], [], []
-    for X_h, y_h in ((X_A, y_A), (X_B, y_B)):
+    for n_half, splits in _split_rows(y, groups, half_seed, inner, stratify):
         s1, s2, d = [], [], []
-        for train_idx, test_idx in inner.split(X_h, y_h):
-            X_tr, y_tr = _safe_indexing(X_h, train_idx), _safe_indexing(y_h, train_idx)
-            X_te, y_te = _safe_indexing(X_h, test_idx), _safe_indexing(y_h, test_idx)
+        for train_rows, test_rows in splits:
+            X_tr, y_tr = _safe_indexing(X, train_rows), _safe_indexing(y, train_rows)
+            X_te, y_te = _safe_indexing(X, test_rows), _safe_indexing(y, test_rows)
             a = clone(estimator_1).fit(X_tr, y_tr)
             b = clone(estimator_2).fit(X_tr, y_tr)
             score_a, score_b = scorer(a, X_te, y_te), scorer(b, X_te, y_te)
             s1.append(score_a)
             s2.append(score_b)
             d.append(score_a - score_b)
-            test_fractions.append(len(test_idx) / _n_rows(y_h))
+            test_fractions.append(len(test_rows) / n_half)
         score_1.append(s1)
         score_2.append(s2)
         diff.append(d)
@@ -488,6 +560,7 @@ def _build_diff_AB(
     y,
     *,
     cv,
+    groups=None,
     scoring=None,
     stratify: bool | None = None,
     fall_back_rho: float | None = None,
@@ -515,6 +588,7 @@ def _build_diff_AB(
         )
     # Lists become arrays; pandas objects and sparse matrices are kept.
     X, y = indexable(X, y)
+    groups = _encode_groups(groups, y)
 
     is_clf = stratify if isinstance(stratify, bool) else is_classifier(estimator_1)
     scheme = _resolve_scheme(cv, y, is_clf, random_state=random_state)
@@ -538,11 +612,21 @@ def _build_diff_AB(
     for _ in range(scheme.n_repeats):
         half_seed = rng.randint(_MAX_SEED)
         tasks.append((half_seed, scheme.make_inner(rng)))
-    _check_split_sizes(y, *tasks[0], is_clf)
+    if groups is not None and groups.y is None:
+        if stratify or isinstance(
+            tasks[0][1], (StratifiedKFold, StratifiedShuffleSplit)
+        ):
+            raise ValueError(
+                "Stratified splits with groups need a single class per group, but "
+                "y differs within at least one group. Use RepeatedKFold or "
+                "ShuffleSplit, and leave stratify unset or False."
+            )
+        is_clf = False
+    _check_split_sizes(y, groups, tasks, is_clf)
 
     results = Parallel(n_jobs=n_jobs, verbose=verbose)(
         delayed(_one_repetition)(
-            estimator_1, estimator_2, X, y, scorer, half_seed, inner, is_clf
+            estimator_1, estimator_2, X, y, groups, scorer, half_seed, inner, is_clf
         )
         for half_seed, inner in tasks
     )
